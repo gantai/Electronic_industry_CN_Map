@@ -21,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 
-from gazetteer import (bookmd, cndate, extract as EX, notes,  # noqa: E402
+from gazetteer import (bookmd, chrono, cndate, extract as EX, notes,  # noqa: E402
                        toxlsx, tsvio, vault)
 
 FAILED = []
@@ -1688,6 +1688,176 @@ def test_i18n_key_parity():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ---------------------------------------------------------------- 年表
+
+CHRONO_FIX = os.path.join(HERE, "fixture", "年表")
+
+
+def test_chrono_dates():
+    """年表的行首日期 —— OCR 稿上的写法五花八门,年份还常承上条。"""
+    print("年表 · 行首日期")
+    ld = lambda s, ctx=None: (lambda g: g and (g["start"], g["end"], g["rest"]))(chrono.lead_date(s, ctx))
+    eq(ld("1958年3月 调任某厂"), ("19580300", "", "调任某厂"), "1958年3月")
+    eq(ld("一九五八年三月，调任"), ("19580300", "", "调任"), "中文数字")
+    eq(ld("１９５８年３月 调任"), ("19580300", "", "调任"), "全角数字")
+    eq(ld("1958.3 调任"), ("19580300", "", "调任"), "1958.3")
+    eq(ld("1958 3月 调任"), ("19580300", "", "调任"), "表格拆格再拼:1958 3月")
+    eq(ld("民国三十七年五月，赴美"), ("19480500", "", "赴美"), "民国纪年")
+    eq(ld("1943—1947年 在校学习"), ("19430000", "19470000", "在校学习"), "起止")
+    eq(ld("1958年3月至6月 试制"), ("19580300", "19580600", "试制"), "止的那头只写了月")
+    eq(ld("3月12日 出生", (1925, 0)), ("19250312", "", "出生"), "只写月日,年份承上")
+    eq(ld("同年 主持研制", (1956, 3)), ("19560000", "", "主持研制"), "「同年」承上")
+    eq(ld("翌年 返回", (1958, 4)), ("19590000", "", "返回"), "「翌年」是下一年")
+    eq(ld("1958—62年 在校学习"), ("19580000", "19620000", "在校学习"), "止年省了世纪")
+    eq(ld("1970年代 转产"), ("19700000", "", "转产"), "「1970年代」立一条,记在头一年")
+    eq(ld("初中毕业", (1940, 0)), None, "「初中」不是「年初」")
+    eq(ld("3个月后返回", (1958, 1)), None, "「3个月」不是三月")
+    g = chrono.lead_date("l962年8月 兼任")
+    eq(g and g["start"], "19620800", "OCR 把 1 认成 l,修回来")
+    check(g and any("OCR" in n for n in g["notes"]), "修过的注明了")
+
+
+def test_chrono_person():
+    """人物年表 → 人物表的行;写明单位与职务的才算任职。"""
+    print("年表 · 人物")
+    text, _ = bookmd.read_text(os.path.join(CHRONO_FIX, "范某某同志生平年表.md"))
+    kidx = EX.known_index(toxlsx.merge_known(os.path.join(REPO, "CN_Electronic_Industry.xlsx"),
+                                             os.path.join(REPO, "src", "geocode.js")))
+    a = chrono.analyze(text, name="范某某同志生平年表", kidx=kidx)
+    eq(a["subject"], "范某某", "标题里的「同志生平年表」剥掉")
+    eq(a["kind"], "person", "认作人物")
+    posts = [(r["年月"], r["单位"], r["职务"]) for r in a["people"] if r["单位"]]
+    eq(posts, [("19491000", "上海市计算技术研究所", "技术员"),
+               ("19560300", "上海电子计算机厂", "总工程师"),
+               ("19620800", "上海无线电十四厂", "副厂长"),
+               ("19850000", "上海电子计算机厂", "顾问")], "四段任职,单位取名录里的规范名")
+    check(not any(r["单位"] for r in a["people"] if r["年月"] == "19580000"),
+          "「到某厂参观」不算任职")
+    eq(a["people"][0]["年月"], "19250312", "年份小标题底下的「3月12日」接上了年份")
+    check("1岁" in a["people"][0]["注"], "小标题上的岁数归这一年的头一条")
+    check(any("年份倒退" in r["注"] for r in a["people"] if r["年月"] == "19660000"),
+          "1985 之后冒出 1966,标出来")
+    eq([l["text"] for l in a["loose"]], ["195年调回工厂。"], "认不出的行单列")
+    check(not any(r["单位"] == "调回工厂" for r in a["people"]), "「调回工厂」不是厂名")
+    eq(chrono.pick_unit("从上海市计算技术研究所调任上海电子计算机厂总工程师",
+                        ["上海市计算技术研究所", "上海电子计算机厂"], kidx),
+       "上海电子计算机厂", "从甲调任乙:取乙,不按名字长短")
+    eq(chrono.pick_unit("从上海电子计算机厂调任上海市计算技术研究所副所长",
+                        ["上海市计算技术研究所", "上海电子计算机厂"], kidx),
+       "上海市计算技术研究所", "反过来也取去处")
+    eq([e["text"] for e in a["entries"] if e["date"] == "19790600"],
+       ["当选为上海市电子学会理事，并主持编写《计算机原理》一书。"], "硬断的行接回去")
+
+
+def test_chrono_unit():
+    """单位年表 → 名称沿革、机构沿革、人物;名录里没有的另给一行。"""
+    print("年表 · 单位")
+    xl = os.path.join(REPO, "CN_Electronic_Industry.xlsx")
+    kidx = EX.known_index(toxlsx.merge_known(xl, os.path.join(REPO, "src", "geocode.js")))
+    start_of = {re.sub(r"[（(][^）)]*[）)]", "", r["raw"]).strip(): r["Start Date"]
+                for r in toxlsx.read_units_full(xl)}
+    text, _ = bookmd.read_text(os.path.join(CHRONO_FIX, "上海无线电十四厂大事记.md"))
+    a = chrono.analyze(text, name="上海无线电十四厂大事记", kidx=kidx, start_of=start_of)
+    eq((a["subject"], a["kind"]), ("上海无线电十四厂", "unit"), "认作单位")
+    eq([(r["Name"], r["From"]) for r in a["names"]], [("上海元件十四厂", "19650000")], "改名")
+    eq([(r["关系"], r["前身"], r["后继"]) for r in a["lineage"]],
+       [("合并", "上海无线电十四厂", "上海无线电十九厂")], "「并入某厂」:本厂是前身")
+    eq(sorted((r["人物"], r["职务"]) for r in a["people"]), [("范某某", "副厂长"), ("赵某", "厂长")],
+       "「某某任副厂长」「任命某某为厂长」都认")
+    eq(a["units"], [], "名录里已有,不另给一行")
+    c = chrono.analyze("# 上海无线电十四厂大事记\n\n1970年 上海电子计算机厂并入本厂。\n",
+                       name="y", kidx=kidx)
+    eq([(r["前身"], r["后继"]) for r in c["lineage"]],
+       [("上海电子计算机厂", "上海无线电十四厂")], "「某厂并入本厂」:本厂是后继")
+    eq([(r["名录"], r["年表"]) for r in a["compare"]], [("1960.07.21", "1958.06")],
+       "始建年跟名录对不上,列出来")
+    b = chrono.analyze("# 上海某某仪表厂大事记\n\n1958年6月 上海某某仪表厂成立。\n1985年 撤销。\n",
+                       name="x", kidx=kidx, city="Shanghai")
+    eq([(r["Unit"], r["Start Date"], r["End Date"], r["City"]) for r in b["units"]],
+       [("上海某某仪表厂", "19580600", "19850000", "Shanghai")], "名录里没有的,给一行厂所名录")
+
+
+def test_chrono_roundtrip():
+    """待核工作簿写出去、勾几行、读回来、并进总表;再跑一遍不重收。"""
+    print("年表 · 待核 → 总表")
+    import openpyxl
+    sys.path.insert(0, os.path.dirname(HERE))
+    import gaz
+    tmp = tempfile.mkdtemp(prefix="gaz-chrono-")
+    try:
+        # 同一份既有 PDF 又有 .md,取 .md
+        os.makedirs(os.path.join(tmp, "in"))
+        for f in ("甲.pdf", "甲.md", "乙.pdf"):
+            _write(os.path.join(tmp, "in", f), "x")
+        eq(sorted(os.path.basename(f) for f in gaz.chrono_inputs([os.path.join(tmp, "in")])),
+           ["乙.pdf", "甲.md"], "有 .md 就不再 OCR 那份 PDF")
+        # 两个子文件夹里同名的两份,各出各的 Word
+        for sub_ in ("人物", "单位"):
+            os.makedirs(os.path.join(tmp, "dup", sub_))
+            shutil.copy(os.path.join(CHRONO_FIX, "范某某同志生平年表.md"),
+                        os.path.join(tmp, "dup", sub_, "同名.md"))
+        out = os.path.join(tmp, "dup-out")
+        with open(os.devnull, "w") as quiet:
+            old, sys.stdout = sys.stdout, quiet
+            try:
+                gaz.main(["chrono", os.path.join(tmp, "dup"), "--out", out, "--xlsx",
+                          os.path.join(REPO, "CN_Electronic_Industry.xlsx")])
+            finally:
+                sys.stdout = old
+        try:
+            import docx  # noqa: F401
+            eq(sorted(f for f in os.listdir(out) if f.endswith(".docx")),
+               ["单位-同名.docx", "同名.docx"], "同名的两份不互相覆盖")
+        except ImportError:
+            pass
+
+        xl = os.path.join(tmp, "总表.xlsx")
+        shutil.copy(os.path.join(REPO, "CN_Electronic_Industry.xlsx"), xl)
+        kidx = EX.known_index(toxlsx.merge_known(xl, os.path.join(REPO, "src", "geocode.js")))
+        aa = [chrono.analyze(bookmd.read_text(os.path.join(CHRONO_FIX, f + ".md"))[0], name=f, kidx=kidx)
+              for f in ("范某某同志生平年表", "上海无线电十四厂大事记")]
+        rv = os.path.join(tmp, "年表待核.xlsx")
+        counts = chrono.write_review(rv, aa)
+        check(counts["people"] > 10, "人物表出了行(%d)" % counts["people"])
+        wb = openpyxl.load_workbook(rv)
+        ws = wb["人物"]
+        head = [c.value for c in ws[1]]
+        for r in range(2, ws.max_row + 1):
+            if ws.cell(row=r, column=head.index("单位") + 1).value:
+                ws.cell(row=r, column=1, value="y")
+        ws.cell(row=2, column=head.index("年月") + 1, value="1949年10月")   # 手改的日期也认
+        for r in range(2, wb["机构沿革"].max_row + 1):
+            wb["机构沿革"].cell(row=r, column=1, value="是")
+        wb.save(rv)
+        bundle, seen = chrono.read_review(rv)
+        check(all(r["单位"] for r in bundle["people"]), "只读回取否为 y 的行")
+        check(seen["people"] > len(bundle["people"]), "分母是全表(%d)" % seen["people"])
+        rep = toxlsx.append(xl, people=bundle["people"], lineage=bundle["lineage"], backup=False,
+                            log=lambda *_: None)
+        eq((rep["people"], rep["lineage"]), (len(bundle["people"]), 1), "写进总表")
+        got = toxlsx.read_flat(xl, toxlsx.SHEET_PEOPLE, toxlsx.PEOPLE_COLS)
+        check(got and all(isinstance(r["年月"], str) for r in got), "人物表的日期存成文本,跟机构沿革一个样")
+        rep = toxlsx.append(xl, people=bundle["people"], lineage=bundle["lineage"], backup=False,
+                            log=lambda *_: None)
+        eq((rep["people"], rep["lineage"]), (0, 0), "再并一遍,一行也不重收")
+        try:
+            import docx  # noqa: F401
+        except ImportError:
+            print("  · 没装 python-docx,Word 那一步跳过")
+            return
+        doc = chrono.new_docx()
+        for i, a in enumerate(aa):
+            chrono.add_to_docx(doc, a, first=not i)
+        out = os.path.join(tmp, "合集.docx")
+        doc.save(out)
+        import docx as _d
+        d = _d.Document(out)
+        check(len(d.tables) >= 4, "两份年表合成一本,表都在(%d 张)" % len(d.tables))
+        check(any("范某某" in p.text for p in d.paragraphs), "人名进了正文")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     for fn in (test_dates, test_names, test_pipeline, test_vault,
                test_book, test_flat_heads, test_fixes, test_users,
@@ -1704,6 +1874,7 @@ def main():
                test_old_review_workbook,
                test_verify_founder_years,
                test_later_rename,
+               test_chrono_dates, test_chrono_person, test_chrono_unit, test_chrono_roundtrip,
                test_i18n_key_parity):
         fn()
     print()

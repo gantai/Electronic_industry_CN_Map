@@ -20,6 +20,8 @@
     gaz geocode --slug ...         新单位 → src/geocode.js 的落点条目草稿
     gaz xlsx   --slug ...          核过的行 → 追加进 CN_Electronic_Industry.xlsx
     gaz run    上海电子工业志.pdf   convert → extract → notes 一气跑完
+    gaz chrono D:\年表              一整个文件夹的年表(PDF 或 .md)→ 每份一个 Word + 一本待核工作簿
+    gaz chrono-xlsx 年表待核.xlsx   核过的年表行 → 人物、名称沿革、机构沿革、厂所名录
 
 没把 gaz 装成命令的话,上面每一行的 `gaz` 都写成 `python tools/gazetteer/gaz.py`
 —— 工具打印下一步时会照你实际的敲法写,照抄即可。
@@ -40,7 +42,7 @@ import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from gazetteer import (bookmd as BOOK, cndate, extract as EX,  # noqa: E402
+from gazetteer import (bookmd as BOOK, chrono as CH, cndate, extract as EX,  # noqa: E402
                        notes as NOTES, toxlsx, tsvio, vault as VAULT)
 
 def _self():
@@ -133,6 +135,7 @@ def review_dir(wd):
 def cmd_check(args):
     print("本机环境:\n")
     for mod, what, how in (("openpyxl", "读写 .xlsx", "pip install openpyxl"),
+                           ("docx", "年表 → Word(gaz chrono)", "pip install python-docx"),
                            ("zhiconv", "扫描件 → Markdown", ZHICONV_INSTALL)):
         try:
             __import__(mod)
@@ -332,6 +335,9 @@ def cmd_diff(args):
         def who_of(x):
             if x.get("前身") or x.get("后继"):
                 return "%s → %s" % (x.get("前身") or "?", x.get("后继") or "?")
+            if x.get("人物"):
+                return " ".join(v for v in (x["人物"], cndate.fmt(x.get("年月")),
+                                            x.get("单位"), x.get("职务")) if v)
             return x.get("Unit") or x.get("Product") or x.get("Name") or "?"
 
         for x in r["added"][:12]:
@@ -968,6 +974,246 @@ def cmd_run(args):
     return 0
 
 
+# ---------------------------------------------------------------- 年表
+
+CHRONO_EXT = (".pdf", ".md", ".markdown", ".txt")
+
+
+def chrono_inputs(paths):
+    """文件、文件夹混着给都行。同一份既有 PDF 又有转好的 .md,用 .md ——
+    那一份也许已经手改过错字,再 OCR 一遍反倒把改好的冲掉。"""
+    found = []
+    for p in paths:
+        if os.path.isdir(p):
+            for root, dirs, files in os.walk(p):
+                dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                for f in sorted(files):
+                    if f.lower().endswith(CHRONO_EXT) and not f.startswith(("~$", ".")):
+                        found.append(os.path.join(root, f))
+        elif os.path.isfile(p):
+            found.append(p)
+        else:
+            print("找不到 %s,跳过" % p)
+    by_stem = {}
+    for f in found:
+        key = os.path.splitext(os.path.abspath(f))[0]
+        old = by_stem.get(key)
+        if old is None or (old.lower().endswith(".pdf") and not f.lower().endswith(".pdf")):
+            by_stem[key] = f
+    return [by_stem[k] for k in sorted(by_stem)]
+
+
+def _chrono_ocr(pdf, md_out, args):
+    """一份 PDF → .md。转过的不再转(--force 才重转)。返回 (.md 路径, 出错原因)。"""
+    if os.path.exists(md_out) and not args.force:
+        print("    已识别过,沿用 %s(PDF 换过就加 --force 重识别)" % os.path.basename(md_out))
+        return md_out, None
+    try:
+        from zhiconv import to_markdown
+    except ImportError:
+        return None, "没装 zhiconv"
+    from pathlib import Path
+    os.makedirs(os.path.dirname(md_out), exist_ok=True)
+    res = to_markdown(Path(pdf), pages=None, language=args.lang, force=args.force,
+                      out=Path(md_out))
+    for w in res.warnings:
+        print("    注意:%s" % w)
+    if not res.ok or not res.output:
+        return None, res.reason or "zhiconv 没说原因"
+    return str(res.output), None
+
+
+def _chrono_line(a):
+    """一份年表一行小结。"""
+    flagged = sum(1 for e in a["entries"] if e["notes"])
+    bits = ["%d 条" % len(a["entries"])]
+    if a["kind"] == "person":
+        posts = [r for r in a["people"] if r["单位"]]
+        bits.append("任职 %d 段(名录内 %d)"
+                    % (len(posts), sum(1 for r in posts if r["名录内"] == "是")))
+    else:
+        if a["units"]:
+            bits.append("名录里还没有,另给一行")
+        for key, zh in (("names", "名称沿革"), ("lineage", "机构沿革"), ("people", "人物")):
+            if a[key]:
+                bits.append("%s %d" % (zh, len(a[key])))
+        if a["compare"]:
+            bits.append("跟名录对不上 %d 处" % len(a["compare"]))
+    if flagged:
+        bits.append("带注 %d" % flagged)
+    if a["loose"]:
+        bits.append("认不出 %d 行" % len(a["loose"]))
+    return "%s「%s」(%s)· %s" % (CH.KIND_ZH[a["kind"]], a["subject"], a["why"], " · ".join(bits))
+
+
+def cmd_chrono(args):
+    """年表 → 每份一个 Word + 合起来一本待核工作簿。扫描件先过 zhiconv。"""
+    files = chrono_inputs(args.src)
+    if not files:
+        sys.exit("没找到年表:给一个放 PDF / .md 的文件夹,或几个文件")
+    out_dir = os.path.abspath(args.out or os.path.join(args.work, "年表"))
+    os.makedirs(out_dir, exist_ok=True)
+    try:
+        import docx  # noqa: F401
+        has_docx = True
+    except ImportError:
+        has_docx = False
+        print("没装 python-docx,这回不出 Word,只出待核工作簿。装法:pip install python-docx\n")
+
+    known = toxlsx.merge_known(args.xlsx, DEFAULT_GEOCODE) if os.path.exists(args.xlsx) else {}
+    kidx = EX.known_index(known)
+    start_of = {}
+    if os.path.exists(args.xlsx):
+        for r in toxlsx.read_units_full(args.xlsx):
+            canon = re.sub(r"[（(][^）)]*[）)]", "", r["raw"]).strip()
+            start_of[canon] = r.get("Start Date")
+    fixes = BOOK.load_fixes(args.fixes)
+
+    # 子文件夹里同名的两份,识别稿与 Word 都按文件名存 —— 撞了就冠上所在文件夹,
+    # 不然后一份会拿前一份的识别稿当自己的
+    stems, used = {}, set()
+    for src in files:
+        stem = os.path.splitext(os.path.basename(src))[0]
+        if stem in used:
+            stem = os.path.basename(os.path.dirname(os.path.abspath(src))) + "-" + stem
+        n = 2
+        base = stem
+        while stem in used:
+            stem, n = "%s-%d" % (base, n), n + 1
+        used.add(stem)
+        stems[src] = stem
+
+    print("%d 份年表,成果放在 %s\n" % (len(files), out_dir))
+    done, failed, combined = [], [], None
+    for i, src in enumerate(files, 1):
+        stem = stems[src]
+        print("[%d/%d] %s" % (i, len(files), os.path.basename(src)))
+        md = src
+        if src.lower().endswith(".pdf"):
+            md, why = _chrono_ocr(src, os.path.join(out_dir, "识别稿", stem + ".md"), args)
+            if not md:
+                print("    转不了:%s" % why)
+                failed.append((src, why))
+                continue
+        text, _enc = BOOK.read_text(md)
+        text, _n = BOOK.fix_model_dash(text)
+        if fixes:
+            text, _ledger = BOOK.apply_fixes(text, fixes)
+        text, _how, _n = BOOK.normalize_page_marks(text, force=args.page_pattern)
+        a = CH.analyze(text, name=stem, kidx=kidx, kind=args.kind, city=args.city,
+                       start_of=start_of)
+        print("    " + _chrono_line(a))
+        if not a["entries"]:
+            print("    一条带日期的记载也没认出来 —— 打开 %s 看看识别稿长什么样" % md)
+        if has_docx:
+            if args.combine:
+                if combined is None:
+                    combined = CH.new_docx()
+                CH.add_to_docx(combined, a, first=not done)
+            else:
+                doc = CH.new_docx()
+                CH.add_to_docx(doc, a)
+                path = os.path.join(out_dir, stem + ".docx")
+                try:
+                    doc.save(path)
+                except PermissionError:
+                    print("    %s 正开在 Word 里,存不进 —— 关掉再跑" % os.path.basename(path))
+        done.append(a)
+
+    if not done:
+        print("\n一份也没读成。")
+        if any(w == "没装 zhiconv" for _s, w in failed):
+            print(ZHICONV_MISSING)
+        return 1
+    if combined is not None:
+        path = os.path.join(out_dir, "年表合集.docx")
+        combined.save(path)
+        print("\nWord 合成一本:%s" % path)
+    elif has_docx:
+        print("\nWord 每份一个,在 %s" % out_dir)
+
+    # 核过的那本不能盖掉 —— 「取否」是一格一格点出来的
+    review = os.path.join(out_dir, "年表待核.xlsx")
+    if os.path.exists(review):
+        from datetime import datetime
+        review = os.path.join(out_dir, "年表待核-%s.xlsx" % datetime.now().strftime("%Y%m%d-%H%M%S"))
+    counts = CH.write_review(review, done)
+    print("待核工作簿:%s" % review)
+    print("  人物 %(people)d 行 · 名称沿革 %(names)d · 机构沿革 %(lineage)d · 新单位 %(units)d" % counts)
+    if failed:
+        print("\n没读成的 %d 份:" % len(failed))
+        for f, why in failed:
+            print("  %s —— %s" % (os.path.basename(f), why))
+        if any(w == "没装 zhiconv" for _s, w in failed):
+            print(ZHICONV_MISSING)
+    print()
+    print("接下来:在 Excel 里打开待核工作簿,先看「说明」那一张。")
+    print("  要的行「取否」写 y,认错的字当场改。核完:")
+    print('    %s chrono-xlsx "%s"' % (SELF, review))
+    return 0
+
+
+def cmd_chrono_xlsx(args):
+    """核过的年表行 → CN_Electronic_Industry.xlsx。"""
+    bundle, seen = CH.read_review(args.review)
+    labels = (("people", "条人物"), ("names", "段名称沿革"), ("lineage", "桩机构沿革"),
+              ("units", "家新单位"))
+    total = sum(len(v) for v in bundle.values())
+    if not total:
+        print("四张表里没有一行「取否」写着 y —— 什么也没做。")
+        print("这是有意为之:没经你点头的记载,不进工作簿。")
+        return 1
+    print("将追加:%s" % "、".join("%d/%d %s" % (len(bundle[k]), seen.get(k, 0), zh)
+                                 for k, zh in labels))
+
+    # 进得了表、却上不了图的,先说清楚 —— 写进去不算错,只是图上见不着
+    kidx = EX.known_index(toxlsx.merge_known(args.xlsx, DEFAULT_GEOCODE))
+    for u in bundle["units"]:
+        kidx.setdefault(str(u.get("Unit", "")).strip(), str(u.get("Unit", "")).strip())
+    def known(name):
+        return any(EX.known_in(n, kidx) for n in toxlsx.split_names(name))
+    off = [r for r in bundle["people"] if r.get("单位") and not known(r["单位"])]
+    if off:
+        print("  %d 条人物的单位名录里没有 —— 照样写进去,但只在人物页上列,"
+              "单位详情里列不出:%s" % (len(off), "、".join(sorted({r["单位"] for r in off})[:5])))
+    bad = [r for r in bundle["lineage"]
+           if not (known(r.get("前身")) and known(r.get("后继")))
+           or r.get("关系") not in toxlsx.RELATIONS]
+    if bad:
+        print("  %d 桩机构沿革前身、后继有不在名录里的,或关系不是%s之一 —— 图上画不出:"
+              % (len(bad), "/".join(toxlsx.RELATIONS)))
+        for r in bad[:6]:
+            print("     %s %s %s → %s" % (r.get("年月"), r.get("关系"), r.get("前身"), r.get("后继")))
+    noname = [r for r in bundle["names"] if not known(r.get("Unit"))]
+    if noname:
+        print("  %d 段名称沿革的 Unit 名录里没有 —— 图上不会按年份改名" % len(noname))
+
+    if args.dry_run:
+        for r in bundle["people"]:
+            print("   + 人物 %s %s %s %s" % (r.get("人物"), cndate.fmt(r.get("年月")),
+                                          r.get("单位", ""), r.get("职务", "")))
+        for r in bundle["units"]:
+            print("   + 单位 %s %s" % (r.get("Unit"), cndate.fmt(r.get("Start Date", ""))))
+        print("(--dry-run,未落笔)")
+        return 0
+    rep = toxlsx.append(args.xlsx, allow_dup=args.allow_dup, units=bundle["units"],
+                        names=bundle["names"], people=bundle["people"],
+                        lineage=bundle["lineage"])
+    print("已写入 %s:人物 +%d、名称沿革 +%d、机构沿革 +%d、单位 +%d"
+          % (os.path.basename(args.xlsx), rep["people"], rep["names"], rep["lineage"],
+             rep["units"]))
+    if rep["skipped"]:
+        print("表内已有、跳过 %d 条:%s" % (len(rep["skipped"]), "、".join(rep["skipped"][:6])))
+        print("确要重复登记,加 --allow-dup。")
+    if rep["units"]:
+        print("新单位还没有落点:%s geocode-city 开草稿,或在表里填 Lat / Lng" % SELF)
+    print("核对无误后提交:")
+    print("  git add -A")
+    print('  git commit -m "补录年表 %s"' % os.path.splitext(os.path.basename(args.review))[0])
+    print("  git push")
+    return 0
+
+
 # ---------------------------------------------------------------- 命令行
 
 def main(argv=None):
@@ -1125,6 +1371,27 @@ def main(argv=None):
     p.add_argument("--min-mentions", type=int, default=2)
     p.add_argument("--auto-keep", type=float)
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("chrono", parents=[common],
+                       help="年表(人物年谱、单位大事记)→ 每份一个 Word + 一本待核工作簿")
+    p.add_argument("src", nargs="+", help="PDF / .md 文件,或放着它们的文件夹(连子文件夹)")
+    p.add_argument("--out", help="成果放哪(默认 gaz-work/年表/)")
+    p.add_argument("--kind", choices=["auto", "person", "unit"], default="auto",
+                   help="这一批是人物还是单位;默认逐份从标题猜")
+    p.add_argument("--city", default="", help="新单位的 City 列(如 Beijing)")
+    p.add_argument("--combine", action="store_true", help="Word 合成一本,不一份一个")
+    p.add_argument("--fixes", help="字形订正表(TSV:错<TAB>对)")
+    p.add_argument("--page-pattern", help="指定页码写法,不用自动认")
+    p.add_argument("--lang", default="ch", help="识别语种(ch / chinese_cht)")
+    p.add_argument("--force", action="store_true", help="转过的 PDF 也重转")
+    p.set_defaults(func=cmd_chrono)
+
+    p = sub.add_parser("chrono-xlsx", parents=[common],
+                       help="核过的年表行 → 人物、名称沿革、机构沿革、厂所名录")
+    p.add_argument("review", help="gaz chrono 出的待核工作簿(你核过的那一份)")
+    p.add_argument("--allow-dup", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=cmd_chrono_xlsx)
 
     SUBCOMMANDS = list(sub.choices)
     args = ap.parse_args(argv)

@@ -23,6 +23,10 @@ SHEET_SEMI = "器件"
 SHEET_COMP = "整机"
 SHEET_NAMES = "名称沿革"
 SHEET_LINEAGE = "机构沿革"
+# 人物:一条年表记载一行。写了单位的是一段任职,地图上那家单位的详情里列得出
+# 这个人;单位空着的是生平(出生、求学、逝世),只在人物页上列。见 src/xlsxio.js
+SHEET_PEOPLE = "人物"
+PEOPLE_COLS = ["人物", "年月", "止", "单位", "职务", "事件", "出处", "Name EN"]
 
 OLD_NAMES = {
     SHEET_UNITS: "Fact and Comp-Shanghai",
@@ -138,11 +142,11 @@ def _last_row(ws, col=1, start=1):
     return last
 
 
-def append(xlsx_path, units=(), semi=(), comp=(), names=(), backup=True,
-           allow_dup=False, log=print):
+def append(xlsx_path, units=(), semi=(), comp=(), names=(), people=(), lineage=(),
+           backup=True, allow_dup=False, log=print):
     wb = _open(xlsx_path)
     report = {"backup": "", "units": 0, "semi": 0, "comp": 0, "names": 0,
-              "skipped": [], "near": []}
+              "people": 0, "lineage": 0, "skipped": [], "near": []}
 
     if backup:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -199,8 +203,14 @@ def append(xlsx_path, units=(), semi=(), comp=(), names=(), backup=True,
         if not rows:
             return
         # 旧本子里这一张还挂着英文标签,追加得追到那一张上去,
-        # 不然会另建一张同名的中文表,数据就分了家
-        ws = wb[tab(wb, sheet) or sheet]
+        # 不然会另建一张同名的中文表,数据就分了家。压根没有这一张(人物表
+        # 头一回进来)就照列名新立一张
+        if tab(wb, sheet) is None:
+            ws = wb.create_sheet(sheet)
+            for c, label in enumerate(cols, 1):
+                ws.cell(row=1, column=c, value=label)
+        else:
+            ws = wb[tab(wb, sheet)]
         for label in ensure:
             if any(r.get(label) not in (None, "") for r in rows):
                 _ensure_column(ws, label)
@@ -253,6 +263,11 @@ def append(xlsx_path, units=(), semi=(), comp=(), names=(), backup=True,
     # Name-History 的 From 一列,原表存的是文本(见 src/xlsxio.js 的 exportWorkbook),照旧
     _append_flat(SHEET_NAMES, ["Unit", "Name", "From", "Name EN", "Remark", "Source"],
                  names, "names", text_cols=("From",), dedup_on=("Unit", "Name", "From"))
+    # 日期照机构沿革表原有的样子存成文本(「19600721」),不让一张表里数字文本混着
+    _append_flat(SHEET_LINEAGE, LINEAGE_COLS, lineage, "lineage", text_cols=("年月",),
+                 dedup_on=("年月", "前身", "后继"))
+    _append_flat(SHEET_PEOPLE, PEOPLE_COLS, people, "people", text_cols=("年月", "止"),
+                 dedup_on=("人物", "年月", "事件"))
     _tidy_after = report["names"] > 0
 
     try:
@@ -519,6 +534,7 @@ DIFF_KEYS = {
     SHEET_SEMI: (("Product", "Factory", "Time"), 2, 1),
     SHEET_NAMES: (("Unit", "Name", "From"), 2, 1),
     SHEET_LINEAGE: (("年月", "前身", "后继"), 2, 1),
+    SHEET_PEOPLE: (("人物", "年月", "事件"), 2, 1),
 }
 
 

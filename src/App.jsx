@@ -8,7 +8,7 @@ import { provinceOf } from "./geocode.js";
 import { strings, detectLang, industryLabel, typeLabel, eventLabel, statLabel, basisLabel,
   districtLabel, cityLabel, provinceLabel, PRECISION_EN } from "./i18n.js";
 import { clampYear, fmtDate, fmtNum, stripLeadingDate, rosette } from "./utils.js";
-import { parseWorkbook, exportWorkbook, nameAt, EMPTY_DATA } from "./xlsxio.js";
+import { parseWorkbook, exportWorkbook, nameAt, postingAt, EMPTY_DATA } from "./xlsxio.js";
 import { loadBundledWorkbook, SOURCE_FILE } from "./data.js";
 
 /* ============================================================
@@ -66,6 +66,15 @@ const spanText = (u, t) =>
   (u.start ? fmtDate(u.start) : t.undatedSpan) + "–" + (u.end ? fmtDate(u.end) : "…");
 /** 英文界面下,表内若给了 `Name EN` 就用英文名 */
 const unitName = (u, lang) => (lang === "en" && u.nameEn ? u.nameEn : u.name);
+const personName = (p, lang) => (lang === "en" && p.nameEn ? p.nameEn : p.name);
+const dateKey = (d) => (d ? d.y * 10000 + (d.m || 0) * 100 + (d.d || 0) : Infinity);
+/* 一段任职的起止。止年是推定的(年表没写,按下一段任职算出来的)就压暗 */
+const PostSpan = ({ e, t }) => (
+  <span className="mono evyear">
+    {e.date ? fmtDate(e.date) : t.undatedSpan}–
+    {e.end ? fmtDate(e.end) : e.till != null ? <span className="guess">{e.till}</span> : "…"}
+  </span>
+);
 const precisionLabel = (k, lang) => (lang === "en" ? PRECISION_EN[k] : PRECISION_LABEL[k]);
 
 /** 单链聚类:把彼此在 ~60km 内的单位归为一「城」,低倍下折叠成一个徽标。
@@ -1153,7 +1162,7 @@ function LineageView({ data, year, setYear, sel, setSel, t, lang }) {
 }
 
 /* ============================================================ DETAIL PANEL ============================================================ */
-function DetailPanel({ u, data, byId, onClose, gotoUnit, statsYear, year, t, lang }) {
+function DetailPanel({ u, data, byId, onClose, gotoUnit, onPerson, peopleById, statsYear, year, t, lang }) {
   if (!u) return null;
   const nm = nameAt(u, year, lang);
   const meta = industryMeta(u.industry);
@@ -1213,6 +1222,29 @@ function DetailPanel({ u, data, byId, onClose, gotoUnit, statsYear, year, t, lan
           })}
         </div>
       )}
+
+      {u.people && u.people.length > 0 && (() => {
+        const rows = u.people.slice().sort((a, b) => dateKey(a.e.date) - dateKey(b.e.date));
+        const here = new Set(rows.filter((r) => postingAt(r.e, year)).map((r) => r.pid)).size;
+        return (
+          <div className="panel-sec">
+            <div className="sec-t mono">{t.secPeople}</div>
+            {rows.map((r, i) => {
+              const p = peopleById[r.pid];
+              return (
+                <div key={i} className={"nameline" + (postingAt(r.e, year) ? " on" : "")}>
+                  <PostSpan e={r.e} t={t} />
+                  <button className="linkbtn" onClick={() => onPerson(r.pid)}>{p ? personName(p, lang) : r.pid}</button>
+                  {r.e.role ? " " + r.e.role : ""}
+                </div>
+              );
+            })}
+            <div className="dimtext mono small">
+              {t.peopleHere(year, here)}{rows.some((r) => r.e.tillInferred) ? " · " + t.tillGuess : ""}
+            </div>
+          </div>
+        );
+      })()}
 
       {u.chain.length > 0 && (
         <div className="panel-sec">
@@ -1316,6 +1348,61 @@ function DetailPanel({ u, data, byId, onClose, gotoUnit, statsYear, year, t, lan
           {u.source && <div className="dimtext small" style={{ marginTop: 6 }}>{t.sourcePrefix}{u.source}</div>}
         </div>
       )}
+    </div>
+  );
+}
+
+/* ============================================================ PERSON ============================================================ */
+/* 一个人的年表,照表里的先后排。写了单位又对得上名录的,点得过去 ——
+   名字取那一年的名号:1956 年的上无十三,就写 1956 年它叫的那个名字。 */
+function PersonPanel({ p, byId, year, onClose, gotoUnit, t, lang }) {
+  if (!p) return null;
+  const posts = p.entries.filter((e) => e.unitId || e.unitText);
+  return (
+    <div className="panel" role="dialog" aria-label={p.name}>
+      <div className="panel-h">
+        <div>
+          <div className="chiprow">
+            <span className="chip mono">{t.personChip}</span>
+            {(p.born || p.died) && (
+              <span className="chip mono">{p.born ? fmtDate(p.born) : "?"}–{p.died ? fmtDate(p.died) : ""}</span>
+            )}
+            <span className="chip mono">{t.personPosts(posts.length)}</span>
+          </div>
+          <h2 className="panel-name">{personName(p, lang)}</h2>
+          {lang === "en" && p.nameEn && <div className="panel-en">{p.name}</div>}
+        </div>
+        <button className="icobtn" onClick={onClose} aria-label={t.close}><X size={15} /></button>
+      </div>
+      <div className="panel-sec">
+        <div className="sec-t mono">{t.secChrono}</div>
+        {p.entries.map((e, i) => {
+          const u = e.unitId ? byId[e.unitId] : null;
+          return (
+            <div key={i} className={"evline" + (postingAt(e, year) ? " on" : "")}>
+              {u ? <PostSpan e={e} t={t} /> : (
+                <span className="mono evyear">
+                  {e.date ? fmtDate(e.date) : t.undatedSpan}{e.end ? "–" + fmtDate(e.end) : ""}
+                </span>
+              )}
+              {u && (
+                <>
+                  <button className="linkbtn" onClick={() => gotoUnit(u.id, e.date ? e.date.y : null)}>
+                    {e.date ? nameAt(u, e.date.y, lang).name : unitName(u, lang)}
+                  </button>
+                  {e.role ? " " + e.role : ""}
+                </>
+              )}
+              {!u && e.unitText && (
+                <span>{e.unitText}{e.role ? " " + e.role : ""} <span className="chip mono dimchip">{t.notInDir}</span></span>
+              )}
+              {e.text && <div className="evnote">{e.text}</div>}
+              {e.source && <div className="evnote mono small">{e.source}</div>}
+            </div>
+          );
+        })}
+        {p.entries.some((e) => e.tillInferred) && <div className="dimtext mono small">{t.tillGuess}</div>}
+      </div>
     </div>
   );
 }
@@ -1590,8 +1677,20 @@ function AboutView({ data, t, lang }) {
   );
 }
 
-function DirectoryView({ data, gotoUnit, onImportFile, onExport, t, lang }) {
+function DirectoryView({ data, byId, gotoUnit, gotoPerson, onImportFile, onExport, t, lang }) {
   const [q, setQ] = useState("");
+  /* 收了人物表才有「人物」那一档 —— 没有就跟从前一模一样 */
+  const [mode, setMode] = useState("units");
+  const people = data.people || [];
+  const showPeople = people.length > 0 && mode === "people";
+  const plist = useMemo(() => {
+    const s = q.trim().toLowerCase();
+    const first = (p) => p.entries.find((e) => e.date);
+    return people
+      .filter((p) => !s || [p.name, p.nameEn, ...p.entries.map((e) => [e.unitText, e.role, e.text].join(" "))]
+        .filter(Boolean).join(" ").toLowerCase().includes(s))
+      .sort((a, b) => dateKey((first(a) || {}).date) - dateKey((first(b) || {}).date) || a.name.localeCompare(b.name));
+  }, [people, q]);
   const [sort, setSort] = useState({ key: "start", dir: 1 });
   const list = useMemo(() => {
     const s = q.trim().toLowerCase();
@@ -1624,11 +1723,20 @@ function DirectoryView({ data, gotoUnit, onImportFile, onExport, t, lang }) {
   return (
     <div className="pagepad">
       <div className="toolbar">
+        {people.length > 0 && (
+          <div className="seg">
+            <button className={"segbtn" + (!showPeople ? " on" : "")} onClick={() => setMode("units")}>{t.dirUnits}</button>
+            <button className={"segbtn" + (showPeople ? " on" : "")} onClick={() => setMode("people")}>{t.dirPeople}</button>
+          </div>
+        )}
         <div className="searchbox">
           <Search size={13} />
-          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder={t.searchUnits} aria-label={t.searchUnitsLabel} />
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder={showPeople ? t.searchPeople : t.searchUnits}
+            aria-label={t.searchUnitsLabel} />
         </div>
-        <span className="dimtext mono">{t.countUnits(list.length, data.units.length)}</span>
+        <span className="dimtext mono">
+          {showPeople ? t.countPeople(plist.length, people.length) : t.countUnits(list.length, data.units.length)}
+        </span>
         <span className="spacer" />
         <label className="btn btn-ghost">
           <Upload size={13} /> {t.importExcel}
@@ -1638,9 +1746,38 @@ function DirectoryView({ data, gotoUnit, onImportFile, onExport, t, lang }) {
         <button className="btn btn-y" onClick={onExport}><Download size={13} /> {t.exportExcel}</button>
       </div>
       <div className="notebar">
-        {t.directoryNote(SOURCE_FILE)}
-        {data.statsYear ? t.statsNoteYear(data.statsYear) : ""}
+        {showPeople ? t.peopleNote : <>{t.directoryNote(SOURCE_FILE)}{data.statsYear ? t.statsNoteYear(data.statsYear) : ""}</>}
       </div>
+      {showPeople ? (
+        <div className="tablewrap">
+          <table className="dirtable peopletable">
+            <thead>
+              <tr><th>{t.thPerson}</th><th className="mono">{t.thYears}</th><th>{t.thPosts}</th><th className="mono">{t.thEntries}</th></tr>
+            </thead>
+            <tbody>
+              {plist.map((p) => {
+                const ys = p.entries.filter((e) => e.date).map((e) => e.date.y);
+                const units = [...new Set(p.entries.filter((e) => e.unitId).map((e) => e.unitId))];
+                const off = [...new Set(p.entries.filter((e) => !e.unitId && e.unitText).map((e) => e.unitText))];
+                return (
+                  <tr key={p.id}>
+                    <td><button className="linkbtn" onClick={() => gotoPerson(p.id)}>{personName(p, lang)}</button></td>
+                    <td className="mono small">{ys.length ? Math.min(...ys) + "–" + Math.max(...ys) : t.undatedSpan}</td>
+                    <td className="small">
+                      {units.map((id) => (
+                        <button key={id} className="linkbtn" onClick={() => gotoUnit(id)}>{unitName(byId[id], lang)}</button>
+                      ))}
+                      {off.length > 0 && <span className="dimtext">{off.join("、")}</span>}
+                    </td>
+                    <td className="mono small">{p.entries.length}</td>
+                  </tr>
+                );
+              })}
+              {!plist.length && <tr><td colSpan={4} className="dimtext" style={{ textAlign: "center", padding: 24 }}>{t.noPeople}</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      ) : (
       <div className="tablewrap">
         <table className="dirtable">
           <thead>
@@ -1682,6 +1819,7 @@ function DirectoryView({ data, gotoUnit, onImportFile, onExport, t, lang }) {
           </tbody>
         </table>
       </div>
+      )}
     </div>
   );
 }
@@ -1714,6 +1852,8 @@ export default function App() {
   const [year, setYear] = useState(() => boot.data.statsYear || Math.round((boot.data.yearMin + boot.data.yearMax) / 2));
   const [playing, setPlaying] = useState(false);
   const [sel, setSel] = useState(null);
+  /* 打开着的人物页。开着它的时候单位详情让位;关掉就回到原来那家 */
+  const [selPerson, setSelPerson] = useState(null);
   const [toast, setToast] = useState(null);
   const [introOpen, setIntroOpen] = useState(true);
   const [flyReq, setFlyReq] = useState(null);
@@ -1727,6 +1867,7 @@ export default function App() {
   const [showableOnly, setShowableOnly] = useState(true);
 
   const byId = useMemo(() => Object.fromEntries(data.units.map((u) => [u.id, u])), [data.units]);
+  const peopleById = useMemo(() => Object.fromEntries((data.people || []).map((p) => [p.id, p])), [data.people]);
 
   useEffect(() => { setYear((y) => clampYear(y, data.yearMin, data.yearMax)); }, [data.yearMin, data.yearMax]);
 
@@ -1755,10 +1896,23 @@ export default function App() {
   const gotoUnit = useCallback((id, y) => {
     setTab("map");
     setSel(id);
+    setSelPerson(null);
     if (y != null) setYear(clampYear(y, data.yearMin, data.yearMax));
     setFlyReq({ id, n: Date.now() });
     setIntroOpen(false);
   }, [data.yearMin, data.yearMax]);
+
+  /* 从名录或单位详情点一个人进来。人物页挂在地图页上 —— 点他任过职的单位,图就飞过去 */
+  const gotoPerson = useCallback((pid) => {
+    setSelPerson(pid);
+    setTab((tb) => (tb === "map" || tb === "lineage" ? tb : "map"));
+    setIntroOpen(false);
+  }, []);
+  const pickUnit = useCallback((id) => {
+    setSel(id);
+    setSelPerson(null);
+    if (id) setIntroOpen(false);
+  }, []);
 
   /* ----- Excel import (local preview only) / export ----- */
   const onImportFile = (file) => {
@@ -1767,6 +1921,7 @@ export default function App() {
       try {
         const next = parseWorkbook(new Uint8Array(ev.target.result));
         setSel(null);
+        setSelPerson(null);
         setOverride(next);
         setShown(new Set(next.units.map((u) => u.industry)));
         setPreview(file.name || t.localFile);
@@ -1794,6 +1949,15 @@ export default function App() {
   }, [data.units, lang]);
 
   const selU = sel ? byId[sel] : null;
+  const selP = selPerson ? peopleById[selPerson] : null;
+  const panel = selP ? (
+    <PersonPanel p={selP} byId={byId} year={year} t={t} lang={lang}
+      onClose={() => setSelPerson(null)} gotoUnit={gotoUnit} />
+  ) : selU ? (
+    <DetailPanel u={selU} data={data} byId={byId} statsYear={data.statsYear} year={year}
+      t={t} lang={lang} onClose={() => setSel(null)} gotoUnit={gotoUnit}
+      onPerson={gotoPerson} peopleById={peopleById} />
+  ) : null;
   const TABS = ["map", "lineage", "products", "directory", "about"];
 
   if (boot.error) {
@@ -1843,12 +2007,12 @@ export default function App() {
         {tab === "map" && (
           <>
             <MapView data={data} byId={byId} year={year} sel={sel}
-              setSel={(id) => { setSel(id); if (id) setIntroOpen(false); }} flyReq={flyReq} shown={shown}
+              setSel={pickUnit} flyReq={flyReq} shown={shown}
               precShown={precShown} showableOnly={showableOnly} t={t} lang={lang} />
             <Legend data={data} shown={shown} setShown={setShown}
               precShown={precShown} setPrecShown={setPrecShown}
               showableOnly={showableOnly} setShowableOnly={setShowableOnly} t={t} lang={lang} />
-            {!selU && introOpen && (
+            {!selU && !selP && introOpen && (
               <div className="panel introcard">
                 <div className="panel-h">
                   <h2 className="panel-name">{t.introTitle}</h2>
@@ -1860,17 +2024,15 @@ export default function App() {
                 <button className="btn btn-ghost small" onClick={() => setTab("lineage")}>{t.introBtn}</button>
               </div>
             )}
-            {selU && <DetailPanel u={selU} data={data} byId={byId} statsYear={data.statsYear} year={year}
-              t={t} lang={lang} onClose={() => setSel(null)} gotoUnit={gotoUnit} />}
+            {panel}
             <Ruler data={data} year={year} setYear={setYear} playing={playing} setPlaying={togglePlay} t={t} lang={lang} />
           </>
         )}
 
         {tab === "lineage" && (
           <>
-            <LineageView data={data} year={year} setYear={setYear} sel={sel} setSel={setSel} t={t} lang={lang} />
-            {selU && <DetailPanel u={selU} data={data} byId={byId} statsYear={data.statsYear} year={year}
-              t={t} lang={lang} onClose={() => setSel(null)} gotoUnit={gotoUnit} />}
+            <LineageView data={data} year={year} setYear={setYear} sel={sel} setSel={pickUnit} t={t} lang={lang} />
+            {panel}
             {/* 谱系页也留着年份尺 —— 年份本来就是两页共用的一个数,
                 只在地图页给尺子,从这边过去就没处调了 */}
             <Ruler data={data} year={year} setYear={setYear} playing={playing} setPlaying={togglePlay} t={t} lang={lang} />
@@ -1882,8 +2044,8 @@ export default function App() {
         {tab === "about" && <AboutView data={data} t={t} lang={lang} />}
 
         {tab === "directory" && (
-          <DirectoryView data={data} gotoUnit={gotoUnit} onImportFile={onImportFile} onExport={onExport}
-            t={t} lang={lang} />
+          <DirectoryView data={data} byId={byId} gotoUnit={gotoUnit} gotoPerson={gotoPerson}
+            onImportFile={onImportFile} onExport={onExport} t={t} lang={lang} />
         )}
       </main>
 
@@ -2162,6 +2324,11 @@ td{padding:7px 10px;border-bottom:1px solid rgba(216,231,246,.1);vertical-align:
 .nameline{font-size:12.5px;margin-bottom:5px;color:var(--paper2)}
 .nameline.on{color:var(--paper)}
 .nameline.on .evyear{background:rgba(242,193,78,.16);border-radius:2px;padding:0 3px}
+.evline.on .evyear{background:rgba(242,193,78,.16);border-radius:2px;padding:0 3px}
+/* 年表没写、按下一段任职推出来的止年 */
+.guess{color:var(--dim)}
+.peopletable{min-width:0}
+.peopletable td:nth-child(3) .linkbtn{margin-right:8px}
 
 /* animations */
 .nb{animation:born .8s ease-out;transform-box:fill-box;transform-origin:center}

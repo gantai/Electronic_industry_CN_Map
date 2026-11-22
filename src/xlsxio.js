@@ -13,6 +13,8 @@ import { parseCNDate, baseName, parenAlias, parenAliases, splitAliases, splitCha
      器件                    半导体器件投产记录(旧名「Semi-Product」)
      整机                    计算机整机研制记录(旧名「Comp-Product」)
      名称沿革                可选;有则名称以此表为准(旧名「Name-History」)
+     机构沿革                可选;一行一桩合并、分立、划归
+     人物                    可选;年表里的一条一行,写了单位的是一段任职
    本文件只做「读取 + 归并」,不改写原表语义:地图上的经纬度来自
    geocode.js 的人工近似值,沿革连线由「Founder」列的措辞推定,
    两者在界面上都会显式标注出处,便于核对。
@@ -24,6 +26,7 @@ const SHEET_HINTS = {
   comp: ["整机", "comp-product", "comp", "计算机"],
   names: ["名称沿革", "name-history", "names", "名称"],
   lineage: ["机构沿革", "lineage", "机构"],
+  people: ["人物", "people", "persons"],
 };
 
 const norm = (s) => String(s == null ? "" : s).trim().toLowerCase();
@@ -491,6 +494,70 @@ function parseNameHistory(ws, match, units) {
   return out;
 }
 
+/* ---------- 人物表(可选) ----------
+   年表里的一条记载一行(见 tools/gazetteer 的 gaz chrono)。写了单位、单位又
+   对得上名录的,是一段任职 —— 那家单位的详情里列得出这个人;单位空着的是生平,
+   只在人物页上列。
+
+   年表多半只写「某年调任某厂」,不写哪年离开。没写「止」的任职,算到此人
+   下一段任职开始的前一年;「兼任」不顶掉原职。再往后没有了,就到逝世那年;
+   连逝世也没写,便一直开着 —— 界面上照样标「推定」,不冒充原书写明的。 */
+const DEATH = /逝世|病逝|去世|病故|辞世|牺牲/;
+const BIRTH = /出生|生于|诞生/;
+const dkey = (d) => (d ? d.y * 10000 + (d.m || 0) * 100 + (d.d || 0) : Infinity);
+
+function parsePeople(ws, match) {
+  const rows = rowsOf(ws);
+  if (!rows.length) return [];
+  const hi = headerIndex(rows, "人物");
+  const col = colFinder(rows[hi] || []);
+  const cP = col("人物", "Person"), cY = col("年月", "Date"), cE = col("止", "End");
+  const cU = col("单位", "Unit"), cR = col("职务", "Role"), cT = col("事件", "Event");
+  const cS = col("出处", "Source"), cN = col("Name EN", "英文名");
+  if (cP < 0 || cY < 0) return [];
+
+  const byName = new Map();
+  rows.slice(hi + 1).forEach((r) => {
+    const name = String(cell(r, cP) || "").trim();
+    if (!name) return;
+    const p = byName.get(name) || { id: "p" + byName.size, name, nameEn: "", entries: [] };
+    const en = String(cell(r, cN) || "").trim();
+    if (en && !p.nameEn) p.nameEn = en;
+    const unitText = String(cell(r, cU) || "").trim();
+    p.entries.push({
+      date: parseCNDate(cell(r, cY)),
+      end: parseCNDate(cell(r, cE)),
+      unitText,
+      unitId: unitText ? match(unitText)[0] || null : null,
+      role: String(cell(r, cR) || "").trim(),
+      text: String(cell(r, cT) || "").trim(),
+      source: String(cell(r, cS) || "").trim(),
+    });
+    byName.set(name, p);
+  });
+
+  const people = [...byName.values()];
+  people.forEach((p) => {
+    p.entries.sort((a, b) => dkey(a.date) - dkey(b.date));
+    const born = p.entries.find((e) => e.date && BIRTH.test(e.text));
+    const died = p.entries.find((e) => e.date && DEATH.test(e.text));
+    p.born = born ? born.date : null;
+    p.died = died ? died.date : null;
+    const posts = p.entries.filter((e) => e.unitId && e.date);
+    posts.forEach((e) => {
+      if (e.end) { e.till = e.end.y; e.tillInferred = false; return; }
+      const next = posts.find((q) => dkey(q.date) > dkey(e.date) && !/兼/.test(q.role + q.text));
+      e.till = next ? Math.max(e.date.y, next.date.y - 1) : p.died ? p.died.y : null;
+      e.tillInferred = true;
+    });
+  });
+  return people;
+}
+
+/** 这一段任职在 year 那年还在不在 */
+export const postingAt = (e, year) =>
+  !!(e.unitId && e.date && e.date.y <= year && (e.till == null || year <= e.till));
+
 /* ---------- 事件推定 ---------- */
 function deriveEvents(units, comp, match, stated = []) {
   const byId = Object.fromEntries(units.map((u) => [u.id, u]));
@@ -557,7 +624,7 @@ export function nameAt(u, year, lang) {
 
 /* ---------- 主入口 ---------- */
 export const EMPTY_DATA = {
-  units: [], semi: [], comp: [], events: [],
+  units: [], semi: [], comp: [], events: [], people: [],
   statsYear: null, yearMin: YEAR_FALLBACK.min, yearMax: YEAR_FALLBACK.max,
   counts: { units: 0, semi: 0, comp: 0, events: 0 },
 };
@@ -574,10 +641,15 @@ export function parseWorkbook(buf) {
   const comp = parseComp(pickSheet(wb, "comp"), match);
   const stated = parseLineage(pickSheet(wb, "lineage"), match);
   const events = deriveEvents(units, comp, match, stated);
+  const people = parsePeople(pickSheet(wb, "people"), match);
 
   const byId = Object.fromEntries(units.map((u) => [u.id, u]));
   semi.forEach((s) => s.unitIds.forEach((id) => byId[id] && byId[id].semi.push(s)));
   comp.forEach((c) => c.unitIds.forEach((id) => byId[id] && byId[id].comp.push(c)));
+  units.forEach((u) => { u.people = []; });
+  people.forEach((p) => p.entries.forEach((e) => {
+    if (e.unitId && byId[e.unitId]) byId[e.unitId].people.push({ pid: p.id, e });
+  }));
 
   const years = [];
   const push = (y) => { if (isFinite(y) && y > 1800 && y < 2100) years.push(y); };
@@ -589,11 +661,12 @@ export function parseWorkbook(buf) {
   const hi = years.length ? Math.max(...years) : YEAR_FALLBACK.max;
 
   return {
-    units, semi, comp, events, statsYear,
+    units, semi, comp, events, people, statsYear,
     namedUnits: Object.keys(explicitNames).length,
     yearMin: Math.max(YEAR_FLOOR, Math.floor((lo - 3) / 5) * 5),
     yearMax: Math.ceil((hi + 3) / 5) * 5,
-    counts: { units: units.length, semi: semi.length, comp: comp.length, events: events.length },
+    counts: { units: units.length, semi: semi.length, comp: comp.length, events: events.length,
+      people: people.length },
   };
 }
 
@@ -677,6 +750,18 @@ export function exportWorkbook(data, filename) {
   const ws5 = XLSX.utils.aoa_to_sheet([["年月", "前身", "关系", "后继", "说明", "出处"], ...linRows]);
   ws5["!cols"] = [{ wch: 11 }, { wch: 44 }, { wch: 7 }, { wch: 24 }, { wch: 40 }, { wch: 30 }];
   XLSX.utils.book_append_sheet(wb, ws5, "机构沿革");
+
+  /* 人物:照表里写的原样导回 —— 单位写的是你填的那几个字,不是认出来的规范名;
+     「止」只导你写下的,推定出来的那一年不写进去 */
+  const pRows = [];
+  (data.people || []).forEach((p) => p.entries.forEach((e) => pRows.push([
+    p.name, ymd8(e.date), ymd8(e.end), e.unitText, e.role, e.text, e.source, p.nameEn || "",
+  ])));
+  if (pRows.length) {
+    const ws6 = XLSX.utils.aoa_to_sheet([["人物", "年月", "止", "单位", "职务", "事件", "出处", "Name EN"], ...pRows]);
+    ws6["!cols"] = [{ wch: 10 }, { wch: 11 }, { wch: 11 }, { wch: 26 }, { wch: 12 }, { wch: 50 }, { wch: 24 }, { wch: 20 }];
+    XLSX.utils.book_append_sheet(wb, ws6, "人物");
+  }
 
   XLSX.writeFile(wb, filename || "CN_Electronic_Industry.xlsx");
 }

@@ -6,7 +6,7 @@
 
 ## 数据源
 
-仓库根目录的 **`CN_Electronic_Industry.xlsx`** 是全站唯一数据源,四张表(末一张可选):
+仓库根目录的 **`CN_Electronic_Industry.xlsx`** 是全站唯一数据源,三张必有、三张可选:
 
 | 工作表 | 内容 | 关键列 |
 | --- | --- | --- |
@@ -15,6 +15,7 @@
 | `整机` | 计算机整机研制记录 | `Product`、`字长`、`内存`、`Speed（次秒）`、`Research Insti`、`Factory`、`Time`、`Personnel`、`Remark` |
 | `名称沿革` | 名称沿革(可选) | `Unit`、`Name`、`From`、`Remark`、`Source`;可选 `Name EN` |
 | `机构沿革` | 机构变动(可选) | `年月`、`前身`、`关系`(合并 / 分立 / 划归 / 合资 / 更名)、`后继`、`说明`、`出处`;前身与后继都可写多家,顿号隔开 |
+| `人物` | 年表里的人(可选) | `人物`、`年月`、`止`、`单位`、`职务`、`事件`、`出处`;可选 `Name EN`。写了单位的是一段任职,单位详情里列得出这个人;单位空着的是生平,只在人物页上列 |
 
 约定与容错:
 
@@ -76,6 +77,13 @@ Markdown → 待核记录 → 追加进工作簿,顺带生成 Obsidian 笔记
 的笔记,`push` 会跳过并出声,不至于被工作簿的旧值冲掉。`geocode.js` 的推定
 坐标在笔记里只作参考,不会不声不响地写进表 —— 你自己填的才作数。
 
+### 年表(人物年谱、单位大事记)
+
+一整个文件夹的年表 PDF,`gaz chrono` 一条命令过完:识别、整理成每份一个 Word,
+再把能入表的记载(任职、改名、并转)收进一本待核工作簿;核完 `gaz chrono-xlsx`
+并进总表。人物进的是 `人物` 表 —— 名录页多一档「人物」,单位详情里列出当年在
+那儿的人。用法见 [`tools/gazetteer/README.md`](tools/gazetteer/README.md) 的「年表」一节。
+
 ### 手里已有转好的 .md
 
 `gaz inspect` 先看一眼稿子的成色(标题层级、页码写法、志书套语的多寡),
@@ -95,7 +103,7 @@ src/
   i18n.js            中英对照(界面文字与分类词表)
   china.geo.json     省界底图(全国尺度)
   city.geo.json      上海区界底图(城市尺度)
-tools/gazetteer/     地方志 Markdown → 待核记录 → 工作簿(见其 README)
+tools/gazetteer/     地方志 / 年表 → 待核记录 → 工作簿;年表另出 Word(见其 README)
 .github/workflows/deploy.yml   push 即自动构建并发布到 GitHub Pages
 ```
 
