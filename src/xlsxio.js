@@ -1,7 +1,7 @@
 import * as XLSX from "xlsx";
 import { PLACES, ALIASES, cityAt } from "./geocode.js";
 import CITY_GEO from "./city.geo.json";
-import { YEAR_FALLBACK, YEAR_FLOOR, EVENT_META } from "./consts.js";
+import { YEAR_RANGE, EVENT_META } from "./consts.js";
 import { parseCNDate, baseName, parenAlias, parenAliases, splitAliases, splitChain,
          stripLeadingDate } from "./utils.js";
 
@@ -625,7 +625,7 @@ export function nameAt(u, year, lang) {
 /* ---------- 主入口 ---------- */
 export const EMPTY_DATA = {
   units: [], semi: [], comp: [], events: [], people: [],
-  statsYear: null, yearMin: YEAR_FALLBACK.min, yearMax: YEAR_FALLBACK.max,
+  statsYear: null, yearMin: YEAR_RANGE.min, yearMax: YEAR_RANGE.max,
   counts: { units: 0, semi: 0, comp: 0, events: 0 },
 };
 
@@ -651,20 +651,11 @@ export function parseWorkbook(buf) {
     if (e.unitId && byId[e.unitId]) byId[e.unitId].people.push({ pid: p.id, e });
   }));
 
-  const years = [];
-  const push = (y) => { if (isFinite(y) && y > 1800 && y < 2100) years.push(y); };
-  units.forEach((u) => { if (u.start) push(u.start.y); if (u.end) push(u.end.y); });
-  semi.forEach((s) => s.date && push(s.date.y));
-  comp.forEach((c) => c.date && push(c.date.y));
-  if (statsYear) push(statsYear);
-  const lo = years.length ? Math.min(...years) : YEAR_FALLBACK.min;
-  const hi = years.length ? Math.max(...years) : YEAR_FALLBACK.max;
-
   return {
     units, semi, comp, events, people, statsYear,
     namedUnits: Object.keys(explicitNames).length,
-    yearMin: Math.max(YEAR_FLOOR, Math.floor((lo - 3) / 5) * 5),
-    yearMax: Math.ceil((hi + 3) / 5) * 5,
+    yearMin: YEAR_RANGE.min,
+    yearMax: YEAR_RANGE.max,
     counts: { units: units.length, semi: semi.length, comp: comp.length, events: events.length,
       people: people.length },
   };

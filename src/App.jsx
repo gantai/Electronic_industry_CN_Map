@@ -959,14 +959,19 @@ function Ruler({ data, year, setYear, playing, setPlaying, t, lang }) {
 
   const evYears = useMemo(() => {
     const m = {};
-    data.events.forEach((v) => { if (v.year != null) (m[v.year] = m[v.year] || []).push(v); });
+    data.events.forEach((v) => {
+      if (v.year != null && v.year >= yearMin && v.year <= yearMax) (m[v.year] = m[v.year] || []).push(v);
+    });
     return m;
-  }, [data.events]);
+  }, [data.events, yearMin, yearMax]);
+  /* 轴外的年份不画 —— 画了也落在尺子外头,点一下还会把年份拨到轴外去 */
   const prodYears = useMemo(() => {
     const m = {};
-    [...data.semi, ...data.comp].forEach((p) => { if (p.date) m[p.date.y] = (m[p.date.y] || 0) + 1; });
+    [...data.semi, ...data.comp].forEach((p) => {
+      if (p.date && p.date.y >= yearMin && p.date.y <= yearMax) m[p.date.y] = (m[p.date.y] || 0) + 1;
+    });
     return m;
-  }, [data.semi, data.comp]);
+  }, [data.semi, data.comp, yearMin, yearMax]);
 
   const setFromClient = (cx) => {
     if (!ref.current) return;
@@ -1062,9 +1067,9 @@ function LineageView({ data, year, setYear, sel, setSel, t, lang }) {
     if (singles.length) families.push({ members: singles, label: t.famOther, isOther: true });
 
     const PXY = 15, LEFT = 18, TOP = 34, ROW = 34;
-    /* 早于轴起点的,横条从轴的左端起画 —— 不这么夹住,它会画到画布外面去,
-       等于凭空消失。真正的年份在详情面板里照旧写着。 */
-    const x = (yy) => LEFT + (Math.max(yy, yearMin) - yearMin) * PXY;
+    /* 轴外的年份夹到两端 —— 早于 1946 的横条从左端起画,晚于 2000 的停在右端;
+       不夹住就画到画布外面去,等于凭空消失。真正的年份在详情面板里照旧写着。 */
+    const x = (yy) => LEFT + (Math.min(Math.max(yy, yearMin), yearMax) - yearMin) * PXY;
     let cy = TOP;
     const rowsY = {}, headers = [];
     families.forEach((f) => {
